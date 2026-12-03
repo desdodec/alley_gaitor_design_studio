@@ -1,0 +1,36 @@
+# Private material: keep outside the repository as well
+/private_research/
+/recordings/
+/data/
+/processed/
+/outputs/
+/artworks/
+/research_results/
+/local/
+/.env
+.env.*
+!.env.example
+*.xlsx
+*.xls
+*.xlsm
+*.zip
+*.parquet
+*.npy
+*.npz
+*.sqlite*
+*.db
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+.ipynb_checkpoints/
+.DS_Store
