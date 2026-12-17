@@ -255,6 +255,9 @@ class Studio:
         self.events = queue.Queue()
         self.load_error = ""
         self.controls = []
+        self.show_names = tk.BooleanVar(value=False)
+        self.name_artists = []
+        self.name_specs = []
         panel = ttk.Frame(root,padding=16)
         panel.pack(side="left",fill="y")
         ttk.Label(panel,text="DESIGN STUDIO",font=("TkDefaultFont",16,"bold")).pack(anchor="w")
@@ -291,6 +294,9 @@ class Studio:
         preview_button = ttk.Button(panel,text="Generate preview",command=self.preview)
         preview_button.pack(fill="x",pady=8)
         self.controls.append(preview_button)
+        name_check = ttk.Checkbutton(panel,text="Display subject names",variable=self.show_names,command=self.refresh_names)
+        name_check.pack(anchor="w",pady=3)
+        self.controls.append(name_check)
         self.export_buttons = []
         for ext in ("svg","png"):
             button = ttk.Button(panel,text="Export "+ext.upper(),command=lambda e=ext:self.export(e))
@@ -307,6 +313,20 @@ class Studio:
         self.canvas = FigureCanvasTkAgg(self.fig,master=root)
         self.canvas.get_tk_widget().pack(side="right",fill="both",expand=True)
 
+    def refresh_names(self):
+        for artist in self.name_artists:
+            try: artist.remove()
+            except (ValueError, NotImplementedError): pass
+        self.name_artists = []
+        if self.show_names.get():
+            bg = self.fig.get_facecolor()
+            color = "#ffffff" if sum(bg[:3])/3 < .5 else "#222222"
+            for ax,label in self.name_specs:
+                self.name_artists.append(ax.text(.5,.015,label,transform=ax.transAxes,ha="center",va="bottom",color=color,fontsize=9,clip_on=False))
+        if self.provenance is not None:
+            self.provenance["display_subject_names"] = bool(self.show_names.get())
+        self.canvas.draw_idle()
+
     def invalidate(self,*args):
         self.provenance = None
         for button in getattr(self,"export_buttons",[]):
@@ -314,6 +334,8 @@ class Studio:
 
     def clear_preview(self):
         self.invalidate()
+        self.name_specs = []
+        self.name_artists = []
         self.fig.clear()
         self.ax=self.fig.add_subplot(111)
         self.ax.set_axis_off()
@@ -439,8 +461,11 @@ class Studio:
             self.ax.set(xlim=(-limit,limit),ylim=(-limit,limit),aspect="equal")
             self.ax.set_axis_off()
             self.fig.subplots_adjust(left=.04,right=.96,bottom=.04,top=.96)
+            self.name_artists = []
+            self.name_specs = [(self.ax,self.path.stem)]
+            self.refresh_names()
             self.canvas.draw()
-            self.provenance = {"method":"portrait-rms-v2","design":self.design.get(),"transform":"log1p except radial original","sha256":self.digest,"source":self.path.name,"intervals_seconds":[[s,e],[u,v]],"palette":self.palette.get(),"rms_bins":[x.tolist() for x in values],"gravity_reference":9.80665,"import_audit":self.audit,"axis_std_bins":[x.tolist() for x in axes],"spatial_method":"axis standard deviations per elapsed-time bin; log1p; fixed geometry; Resonance uses FFT of variability envelope"}
+            self.provenance = {"method":"portrait-rms-v2","design":self.design.get(),"transform":"log1p except radial original","sha256":self.digest,"source":self.path.name,"intervals_seconds":[[s,e],[u,v]],"palette":self.palette.get(),"rms_bins":[x.tolist() for x in values],"gravity_reference":9.80665,"import_audit":self.audit,"display_subject_names":bool(self.show_names.get()),"axis_std_bins":[x.tolist() for x in axes],"spatial_method":"axis standard deviations per elapsed-time bin; log1p; fixed geometry; Resonance uses FFT of variability envelope"}
             self.progress.configure(value=100)
             for button in self.export_buttons: button.state(["!disabled"])
             self.status.set(f"{self.path.name} | {self.design.get()} ready. Check intervals. Excluded {self.audit['nonfinite_excluded']} nonfinite rows; retained {self.audit['duplicate_timestamps_retained']} duplicate times; sorted {self.audit['minor_timestamp_reversals_sorted']} reversals.")
@@ -488,6 +513,8 @@ class Studio:
                     bg,c1,c2=PALETTES[palette]
                     self.fig.set_facecolor(bg)
                     meta=[]
+                    self.name_specs=[]
+                    self.name_artists=[]
                     if kind=="Collective":
                         cols=int(np.ceil(np.sqrt(len(records))))
                         rows=int(np.ceil(len(records)/cols))
@@ -497,6 +524,7 @@ class Studio:
                             ax.set_facecolor(bg)
                             limit,rms,axes=render_design(ax,data,bounds,(c1,c2),design)
                             plots.append((ax,limit))
+                            self.name_specs.append((ax,p.stem))
                             meta.append({"source":p.name,"sha256":digest,"intervals":bounds,"audit":audit})
                         limit=max(l for ax,l in plots)
                         for ax,_ in plots:
@@ -515,12 +543,14 @@ class Studio:
                                     r=5+np.arange(len(q))*.12+8*q[:,k]
                                     ax.plot(r*np.cos(a),r*np.sin(a),color=(c1,c2)[j],lw=.65,alpha=.7)
                             meta.append({"source":p.name,"sha256":digest,"intervals":bounds,"audit":audit})
+                        self.name_specs.append((ax," · ".join(p.stem for p,*_ in records)))
                         ax.set_aspect("equal")
                         ax.set_axis_off()
                     self.ax=self.fig.axes[0]
                     self.fig.subplots_adjust(left=.03,right=.97,bottom=.03,top=.97,wspace=.02,hspace=.02)
+                    self.refresh_names()
                     self.canvas.draw()
-                    self.provenance={"method":"group-v1","mode":kind,"design":design if kind=="Collective" else "multichannel spiral","palette":palette,"participants":meta,"alignment":"180 equal elapsed-time bins per journey; no simultaneous movement implied"}
+                    self.provenance={"method":"group-v1","mode":kind,"display_subject_names":bool(self.show_names.get()),"design":design if kind=="Collective" else "multichannel spiral","palette":palette,"participants":meta,"alignment":"180 equal elapsed-time bins per journey; no simultaneous movement implied"}
                     for button in self.export_buttons: button.state(["!disabled"])
                     self.progress.configure(value=100)
                     self.status.set(f"{kind}: {len(records)} participants. Review automatic intervals.")
