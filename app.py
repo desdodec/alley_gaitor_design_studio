@@ -116,6 +116,49 @@ def geometry(values, journey):
     radius = 20*values
     return np.column_stack((radius*np.cos(angle),radius*np.sin(angle)))
 
+DESIGNS = ("Petal bloom", "Seedhead", "Allium", "Contour imprint", "Radial original")
+
+def draw_portrait(ax, values, colors, design):
+    # Shared monotonic compression, not per-person normalization.
+    # One mark per measured bin; no random or duplicated marks.
+    for j, (vals, color) in enumerate(zip(values, colors)):
+        q = np.log1p(vals)
+        n = len(q)
+        for i, v in enumerate(q):
+            k = 2*i+j
+            angle = k*np.pi*(3-np.sqrt(5))
+            ca, sa = np.cos(angle), np.sin(angle)
+            if design == "Petal bloom":
+                # Closed lens: length and width both encode the bin.
+                t = np.linspace(0,1,65)
+                length = 28*v
+                x = length*t
+                y = length*.19*np.sin(np.pi*t)
+                xx = np.r_[x,x[::-1]]
+                yy = np.r_[y,-y[::-1]]
+                ax.plot(xx*ca-yy*sa,xx*sa+yy*ca,color=color,lw=.48,alpha=.72)
+            elif design == "Seedhead":
+                r = 2.2*np.sqrt(k)
+                ax.add_patch(__import__("matplotlib.patches",fromlist=["Ellipse"]).Ellipse((r*ca,r*sa), 2.5*v,1.4*v,angle=np.degrees(angle),facecolor=color,edgecolor="none",alpha=.85))
+            elif design == "Allium":
+                r = 24*v
+                ax.plot([0,r*ca],[0,r*sa],color=color,lw=.38,alpha=.45)
+                ax.add_patch(__import__("matplotlib.patches",fromlist=["Circle"]).Circle((r*ca,r*sa),v*.9,fill=False,edgecolor=color,lw=.55))
+            elif design == "Contour imprint":
+                # Consecutive bins trace a single expanding spiral per journey.
+                pass
+            else:
+                a = (i*np.pi*(3-np.sqrt(5))) % np.pi+j*np.pi
+                ax.plot([0,20*vals[i]*np.cos(a)],[0,20*vals[i]*np.sin(a)],color=color,lw=.65)
+        if design == "Contour imprint":
+            a = np.linspace(0,10*np.pi,n)+j*np.pi
+            r = 2+np.arange(n)*.18+3*q
+            ax.plot(r*np.cos(a),r*np.sin(a),color=color,lw=.8)
+    ax.autoscale_view()
+    lo,hi = ax.get_xlim()
+    bot,top = ax.get_ylim()
+    return max(abs(lo),abs(hi),abs(bot),abs(top),1)*1.08
+
 class Studio:
     def __init__(self, root):
         self.root = root
@@ -138,6 +181,11 @@ class Studio:
             v.trace_add("write",self.invalidate)
             ttk.Entry(panel,textvariable=v).pack(fill="x")
             self.bounds.append(v)
+        self.design = tk.StringVar(value=DESIGNS[0])
+        ttk.Label(panel,text="Portrait design").pack(anchor="w",pady=(12,0))
+        design_box = ttk.Combobox(panel,textvariable=self.design,values=DESIGNS,state="readonly")
+        design_box.pack(fill="x")
+        design_box.bind("<<ComboboxSelected>>",lambda e:self.preview())
         self.palette = tk.StringVar(value="Herbarium")
         ttk.Label(panel,text="Palette").pack(anchor="w",pady=(12,0))
         cb = ttk.Combobox(panel,textvariable=self.palette,values=list(PALETTES),state="readonly")
@@ -206,16 +254,12 @@ class Studio:
             self.fig.set_facecolor(bg)
             self.ax.clear()
             self.ax.set_facecolor(bg)
-            for j,(vals,color) in enumerate(zip(values,(c1,c2))):
-                points = geometry(vals,j)
-                for x,y in points:
-                    self.ax.plot([0,x],[0,y],color=color,linewidth=.65,solid_capstyle="round")
-            limit = max(1,20*max(np.max(x) for x in values))*1.12
+            limit = draw_portrait(self.ax, values, (c1,c2), self.design.get())
             self.ax.set(xlim=(-limit,limit),ylim=(-limit,limit),aspect="equal")
             self.ax.set_axis_off()
             self.fig.subplots_adjust(left=.04,right=.96,bottom=.04,top=.96)
             self.canvas.draw()
-            self.provenance = {"method":"radial-rms-v1","sha256":self.digest,"source":self.path.name,"intervals_seconds":[[s,e],[u,v]],"palette":self.palette.get(),"rms_bins":[x.tolist() for x in values],"drawing_units_per_rms":20,"gravity_reference":9.80665}
+            self.provenance = {"method":"portrait-rms-v2","design":self.design.get(),"transform":"log1p except radial original","sha256":self.digest,"source":self.path.name,"intervals_seconds":[[s,e],[u,v]],"palette":self.palette.get(),"rms_bins":[x.tolist() for x in values],"gravity_reference":9.80665}
             self.status.set("Preview ready. 360 measured summaries; no random embellishment.")
         except Exception as e:
             self.status.set(str(e))
