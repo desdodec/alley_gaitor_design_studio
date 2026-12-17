@@ -79,9 +79,26 @@ def load_recording(path):
         except (ValueError, TypeError, IndexError) as exc:
             raise ValueError(f"Invalid acceleration row {line}: {exc}") from exc
     a = np.array(samples, dtype=float)
-    if a.ndim != 2 or len(a) < 2 or not np.isfinite(a).all() or np.any(np.diff(a[:,0]) <= 0):
-        raise ValueError("Recording must contain finite, strictly increasing timestamps")
-    return a, hashlib.sha256(raw).hexdigest()
+    if a.ndim != 2 or len(a) < 2:
+        raise ValueError("Not enough acceleration samples")
+    original_count = len(a)
+    finite = np.isfinite(a).all(axis=1)
+    a = a[finite]
+    if len(a)<2:
+        raise ValueError("Not enough finite acceleration samples")
+    dt = np.diff(a[:,0])
+    # A substantial clock reversal may indicate a restarted recording.
+    if np.any(dt < -1.0):
+        raise ValueError(f"Recording clock reversed by {-dt.min():.3f} s; possible recording restart. Cannot safely combine sessions.")
+    reversals = int(np.sum(dt<0))
+    a = a[np.argsort(a[:,0],kind="stable")]
+    duplicates = int(np.sum(np.diff(a[:,0])==0))
+    # Keep every finite measured sample, including equal timestamps.
+    # Time-bin RMS can naturally accommodate multiple samples at one time.
+    if a[-1,0] <= a[0,0]:
+        raise ValueError("Recording has no positive elapsed duration")
+    audit = {"original_samples":original_count,"nonfinite_excluded":int(original_count-len(a)),"duplicate_timestamps_retained":duplicates,"minor_timestamp_reversals_sorted":reversals}
+    return a, hashlib.sha256(raw).hexdigest(), audit
 
 def detect_journeys(a):
     t = a[:,0]
@@ -318,14 +335,14 @@ class Studio:
         self.path = path
         for field in self.bounds: field.set("")
         def work():
-            data,digest = load_recording(path)
+            data,digest,audit = load_recording(path)
             try:
-                return data,digest,detect_journeys(data),""
+                return data,digest,detect_journeys(data),"",audit
             except ValueError as exc:
-                return data,digest,None,str(exc)
+                return data,digest,None,str(exc),audit
         def done(result):
             self.cache[path] = result
-            self.data,self.digest,bounds,error = result
+            self.data,self.digest,bounds,error,self.audit = result
             if bounds is None:
                 self.status.set(f"{path.name}: loaded {len(self.data)} samples. {error}")
                 return
@@ -363,10 +380,10 @@ class Studio:
             self.ax.set_axis_off()
             self.fig.subplots_adjust(left=.04,right=.96,bottom=.04,top=.96)
             self.canvas.draw()
-            self.provenance = {"method":"portrait-rms-v2","design":self.design.get(),"transform":"log1p except radial original","sha256":self.digest,"source":self.path.name,"intervals_seconds":[[s,e],[u,v]],"palette":self.palette.get(),"rms_bins":[x.tolist() for x in values],"gravity_reference":9.80665}
+            self.provenance = {"method":"portrait-rms-v2","design":self.design.get(),"transform":"log1p except radial original","sha256":self.digest,"source":self.path.name,"intervals_seconds":[[s,e],[u,v]],"palette":self.palette.get(),"rms_bins":[x.tolist() for x in values],"gravity_reference":9.80665,"import_audit":self.audit}
             self.progress.configure(value=100)
             for button in self.export_buttons: button.state(["!disabled"])
-            self.status.set(f"{self.path.name} | {self.design.get()} ready. Check estimated journey intervals.")
+            self.status.set(f"{self.path.name} | {self.design.get()} ready. Check intervals. Excluded {self.audit['nonfinite_excluded']} nonfinite rows; retained {self.audit['duplicate_timestamps_retained']} duplicate times; sorted {self.audit['minor_timestamp_reversals_sorted']} reversals.")
         except Exception as e:
             self.progress.configure(value=0)
             self.clear_preview()
