@@ -1,4 +1,7 @@
 import csv
+import queue
+import threading
+from matplotlib.collections import LineCollection
 import io
 import zipfile
 from openpyxl import load_workbook
@@ -67,7 +70,15 @@ def load_recording(path):
         cols = [column(("time",)), column(("accelerationx","accx","x")), column(("accelerationy","accy","y")), column(("accelerationz","accz","z"))]
     except StopIteration:
         raise ValueError("Expected time and acceleration X, Y, Z columns")
-    a = np.array([[float(r[i]) for i in cols] for r in rows[1:] if any(r)], dtype=float)
+    samples = []
+    for line, r in enumerate(rows[1:], 2):
+        if all(i >= len(r) or r[i] is None or str(r[i]).strip() == "" for i in cols):
+            continue
+        try:
+            samples.append([float(r[i]) for i in cols])
+        except (ValueError, TypeError, IndexError) as exc:
+            raise ValueError(f"Invalid acceleration row {line}: {exc}") from exc
+    a = np.array(samples, dtype=float)
     if a.ndim != 2 or len(a) < 2 or not np.isfinite(a).all() or np.any(np.diff(a[:,0]) <= 0):
         raise ValueError("Recording must contain finite, strictly increasing timestamps")
     return a, hashlib.sha256(raw).hexdigest()
@@ -167,11 +178,18 @@ class Studio:
         self.paths = []
         self.provenance = None
         self.data = None
+        self.busy = False
+        self.cache = {}
+        self.events = queue.Queue()
+        self.load_error = ""
+        self.controls = []
         panel = ttk.Frame(root,padding=16)
         panel.pack(side="left",fill="y")
         ttk.Label(panel,text="DESIGN STUDIO",font=("TkDefaultFont",16,"bold")).pack(anchor="w")
-        ttk.Button(panel,text="Load data folder",command=self.folder).pack(fill="x",pady=10)
-        self.recordings = tk.Listbox(panel,width=35,height=12,exportselection=False)
+        folder_button = ttk.Button(panel,text="Load data folder",command=self.folder)
+        folder_button.pack(fill="x",pady=10)
+        self.controls.append(folder_button)
+        self.recordings = tk.Listbox(panel,width=35,height=7,exportselection=False)
         self.recordings.pack(fill="x")
         self.recordings.bind("<<ListboxSelect>>",self.select)
         self.bounds = []
@@ -179,23 +197,35 @@ class Studio:
             ttk.Label(panel,text=label).pack(anchor="w",pady=(8,0))
             v = tk.StringVar()
             v.trace_add("write",self.invalidate)
-            ttk.Entry(panel,textvariable=v).pack(fill="x")
+            entry = ttk.Entry(panel,textvariable=v)
+            entry.pack(fill="x")
+            self.controls.append(entry)
             self.bounds.append(v)
         self.design = tk.StringVar(value=DESIGNS[0])
         ttk.Label(panel,text="Portrait design").pack(anchor="w",pady=(12,0))
         design_box = ttk.Combobox(panel,textvariable=self.design,values=DESIGNS,state="readonly")
         design_box.pack(fill="x")
+        self.controls.append(design_box)
         design_box.bind("<<ComboboxSelected>>",lambda e:self.preview())
         self.palette = tk.StringVar(value="Herbarium")
         ttk.Label(panel,text="Palette").pack(anchor="w",pady=(12,0))
         cb = ttk.Combobox(panel,textvariable=self.palette,values=list(PALETTES),state="readonly")
         cb.pack(fill="x")
+        self.controls.append(cb)
         cb.bind("<<ComboboxSelected>>",lambda e:self.preview())
-        ttk.Button(panel,text="Generate preview",command=self.preview).pack(fill="x",pady=12)
+        preview_button = ttk.Button(panel,text="Generate preview",command=self.preview)
+        preview_button.pack(fill="x",pady=8)
+        self.controls.append(preview_button)
+        self.export_buttons = []
         for ext in ("svg","png"):
-            ttk.Button(panel,text="Export "+ext.upper(),command=lambda e=ext:self.export(e)).pack(fill="x",pady=3)
+            button = ttk.Button(panel,text="Export "+ext.upper(),command=lambda e=ext:self.export(e))
+            button.pack(fill="x",pady=3)
+            self.export_buttons.append(button)
+            button.state(["disabled"])
         self.status = tk.StringVar(value="Load a folder to begin.")
-        ttk.Label(panel,textvariable=self.status,wraplength=250).pack(anchor="w",pady=12)
+        self.progress = ttk.Progressbar(panel,mode="determinate",maximum=100)
+        self.progress.pack(fill="x",pady=(8,0))
+        ttk.Label(panel,textvariable=self.status,wraplength=250).pack(anchor="w",pady=6)
         self.fig = Figure(figsize=(7,7))
         self.ax = self.fig.add_subplot(111)
         self.ax.set_axis_off()
@@ -204,47 +234,118 @@ class Studio:
 
     def invalidate(self,*args):
         self.provenance = None
+        for button in getattr(self,"export_buttons",[]):
+            button.state(["disabled"])
+
+    def clear_preview(self):
+        self.invalidate()
+        self.ax.clear()
+        self.ax.set_axis_off()
+        self.canvas.draw_idle()
+
+    def set_busy(self, busy):
+        self.busy = busy
+        for widget in self.controls:
+            widget.state(["disabled"] if busy else ["!disabled"])
+        self.recordings.configure(state="disabled" if busy else "normal")
+        if busy:
+            self.invalidate()
+            self.progress.configure(mode="indeterminate")
+            self.progress.start(12)
+        else:
+            self.progress.stop()
+            self.progress.configure(mode="determinate",value=0)
+
+    def task(self, work, done, label):
+        if self.busy:
+            return
+        self.set_busy(True)
+        self.status.set(label)
+        def worker():
+            try:
+                self.events.put((True,work()))
+            except Exception as exc:
+                self.events.put((False,f"{type(exc).__name__}: {exc}"))
+        threading.Thread(target=worker,daemon=True).start()
+        def poll():
+            try:
+                ok,result = self.events.get_nowait()
+            except queue.Empty:
+                self.root.after(50,poll)
+                return
+            self.set_busy(False)
+            if ok:
+                done(result)
+            else:
+                self.load_error = result
+                self.status.set(result)
+                messagebox.showerror("Processing failed",result)
+        self.root.after(50,poll)
 
     def folder(self):
+        if self.busy: return
         folder = filedialog.askdirectory()
         if not folder: return
-        self.paths = sorted(p for p in Path(folder).rglob("*") if p.is_file() and not p.name.startswith("~$") and recording_format(p))
-        self.recordings.delete(0,"end")
         self.data = None
-        self.invalidate()
-        for p in self.paths:
-            self.recordings.insert("end",str(p.relative_to(folder)))
-        self.status.set(f"{len(self.paths)} recordings found.")
-        if self.paths:
-            self.recordings.selection_set(0)
-            self.select()
-        else:
-            messagebox.showwarning("Import","No readable acceleration recordings found. Files may be cloud-only placeholders; download them locally and try again.")
+        self.cache.clear()
+        self.load_error = ""
+        self.recordings.delete(0,"end")
+        self.clear_preview()
+        def scan():
+            return sorted(p for p in Path(folder).rglob("*") if p.is_file() and not p.name.startswith("~$") and recording_format(p))
+        def done(paths):
+            self.paths = paths
+            for p in paths:
+                self.recordings.insert("end",str(p.relative_to(folder)))
+            if paths:
+                self.recordings.selection_set(0)
+                self.select()
+            else:
+                self.status.set("No readable recordings found.")
+                messagebox.showwarning("Import","No readable recordings found. Download cloud files locally.")
+        self.task(scan,done,"Scanning folder for recordings…")
 
     def select(self,event=None):
+        if self.busy: return
         sel = self.recordings.curselection()
         if not sel: return
-        self.invalidate()
+        path = self.paths[sel[0]]
+        if self.data is not None and getattr(self,"path",None)==path:
+            return
+        self.clear_preview()
         self.data = None
-        try:
-            self.path = self.paths[sel[0]]
-            self.data,self.digest = load_recording(self.path)
-            for v in self.bounds: v.set("")
+        self.load_error = ""
+        self.path = path
+        for field in self.bounds: field.set("")
+        def work():
+            data,digest = load_recording(path)
             try:
-                bounds = detect_journeys(self.data)
+                return data,digest,detect_journeys(data),""
             except ValueError as exc:
-                self.status.set(str(exc))
+                return data,digest,None,str(exc)
+        def done(result):
+            self.cache[path] = result
+            self.data,self.digest,bounds,error = result
+            if bounds is None:
+                self.status.set(f"{path.name}: loaded {len(self.data)} samples. {error}")
                 return
             for field,value in zip(self.bounds,bounds):
                 field.set(str(value))
             self.preview()
-            if self.provenance:
-                self.status.set("Estimated first two movement bouts. Check intervals before export; direction not verified.")
-        except Exception as e:
-            self.status.set(str(e))
+        if path in self.cache:
+            done(self.cache[path])
+        else:
+            self.task(work,done,f"Reading {path.name} and detecting journeys…")
 
     def preview(self):
+        if self.busy: return
         self.invalidate()
+        if self.data is None:
+            self.status.set(self.load_error or "Load a recording first.")
+            return
+        self.progress.configure(value=20)
+        self.status.set("Calculating movement features…")
+        self.root.update_idletasks()
         try:
             if self.data is None: raise ValueError("Select a valid recording first")
             s,e,u,v = [float(x.get()) for x in self.bounds]
@@ -254,15 +355,22 @@ class Studio:
             self.fig.set_facecolor(bg)
             self.ax.clear()
             self.ax.set_facecolor(bg)
+            self.progress.configure(value=50)
+            self.status.set("Rendering "+self.design.get()+"…")
+            self.root.update_idletasks()
             limit = draw_portrait(self.ax, values, (c1,c2), self.design.get())
             self.ax.set(xlim=(-limit,limit),ylim=(-limit,limit),aspect="equal")
             self.ax.set_axis_off()
             self.fig.subplots_adjust(left=.04,right=.96,bottom=.04,top=.96)
             self.canvas.draw()
             self.provenance = {"method":"portrait-rms-v2","design":self.design.get(),"transform":"log1p except radial original","sha256":self.digest,"source":self.path.name,"intervals_seconds":[[s,e],[u,v]],"palette":self.palette.get(),"rms_bins":[x.tolist() for x in values],"gravity_reference":9.80665}
-            self.status.set("Preview ready. 360 measured summaries; no random embellishment.")
+            self.progress.configure(value=100)
+            for button in self.export_buttons: button.state(["!disabled"])
+            self.status.set(f"{self.path.name} | {self.design.get()} ready. Check estimated journey intervals.")
         except Exception as e:
-            self.status.set(str(e))
+            self.progress.configure(value=0)
+            self.clear_preview()
+            self.status.set(f"Preview failed: {e}")
 
     def export(self,ext):
         if self.provenance is None:
