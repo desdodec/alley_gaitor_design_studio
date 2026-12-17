@@ -20,16 +20,37 @@ PALETTES = {
     "Ember": ("#f9eee5", "#942d28", "#d48a44"),
 }
 
+def recording_format(path):
+    try:
+        with path.open("rb") as stream:
+            head = stream.read(4096)
+        if head.startswith(b"PK"):
+            with zipfile.ZipFile(path) as archive:
+                names = archive.namelist()
+                if "xl/workbook.xml" in names:
+                    return "xlsx"
+                if any(n.lower().endswith(".csv") for n in names):
+                    return "zip"
+        else:
+            header = head.decode("utf-8-sig").splitlines()[0]
+            normalized = re.sub(r"[^a-z0-9]", "", header.lower())
+            if "time" in normalized and all("acceleration"+axis in normalized for axis in "xyz"):
+                return "csv"
+    except (OSError, ValueError, IndexError, zipfile.BadZipFile):
+        pass
+    return None
+
 def load_recording(path):
     raw = Path(path).read_bytes()
     tables = []
-    if path.suffix.lower() == ".xlsx":
+    kind = recording_format(path)
+    if kind == "xlsx":
         wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
         try:
             tables = [list(ws.values) for ws in wb.worksheets]
         finally:
             wb.close()
-    elif path.suffix.lower() == ".zip":
+    elif kind == "zip":
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
             tables = [list(csv.reader(z.read(n).decode("utf-8-sig").splitlines())) for n in z.namelist() if n.lower().endswith(".csv")]
     else:
@@ -139,7 +160,7 @@ class Studio:
     def folder(self):
         folder = filedialog.askdirectory()
         if not folder: return
-        self.paths = sorted(p for p in Path(folder).rglob("*") if p.is_file() and p.suffix.lower() in (".csv",".xlsx",".zip") and not p.name.startswith("~$"))
+        self.paths = sorted(p for p in Path(folder).rglob("*") if p.is_file() and not p.name.startswith("~$") and recording_format(p))
         self.recordings.delete(0,"end")
         self.data = None
         self.invalidate()
@@ -150,7 +171,7 @@ class Studio:
             self.recordings.selection_set(0)
             self.select()
         else:
-            messagebox.showwarning("Import","No CSV, XLSX or ZIP recordings found. Select a local downloaded folder.")
+            messagebox.showwarning("Import","No readable acceleration recordings found. Files may be cloud-only placeholders; download them locally and try again.")
 
     def select(self,event=None):
         sel = self.recordings.curselection()
