@@ -2,6 +2,7 @@ import csv
 import queue
 import threading
 from matplotlib.collections import LineCollection
+from matplotlib.colors import LinearSegmentedColormap
 import io
 import zipfile
 from openpyxl import load_workbook
@@ -33,10 +34,38 @@ PALETTES.update({
     "Electric": ("#101018","#00d9ff","#ff4da6","#f9df45","#9d77ff","#62e88a"),
 })
 
-def palette_color(colors, journey, index):
-    if len(colors)==2:
-        return colors[journey]
-    return colors[(index+journey*2)%len(colors)]
+COLOR_MODES = ("Journey colours", "Full spectrum", "Chromatic gradient", "Data-driven intensity", "Individual identity")
+
+class ColorScheme:
+    def __init__(self, colors, mode, person=0):
+        self.colors = tuple(colors)
+        self.mode = mode
+        self.person = person
+        self.cmap = LinearSegmentedColormap.from_list("portrait", self.colors, N=256)
+    def __getitem__(self, key):
+        return self.colors[key]
+    def color(self, journey, index, progress=0., intensity=0.):
+        if self.mode == "Journey colours":
+            return self.colors[journey]
+        if self.mode == "Full spectrum":
+            return self.colors[(index+journey*2)%len(self.colors)]
+        if self.mode == "Chromatic gradient":
+            return self.cmap(np.clip((journey+progress)/2,0,1))
+        if self.mode == "Data-driven intensity":
+            return self.cmap(np.clip(np.log1p(max(0.,intensity))/np.log1p(8.),0,1))
+        base = (self.person * 0.61803398875) % 1
+        return self.cmap((base + .16*progress + .08*journey)%1)
+
+def palette_color(colors, journey, index, progress=0., intensity=0.):
+    return colors.color(journey,index,progress,intensity)
+
+def colored_line(ax,x,y,colors,journey,values,lw=.8,alpha=.8,index=0):
+    points=np.column_stack((x,y))
+    segments=np.stack((points[:-1],points[1:]),axis=1)
+    n=len(segments)
+    shades=[palette_color(colors,journey,index+i,i/max(1,n-1),float((values[i]+values[i+1])/2)) for i in range(n)]
+    ax.add_collection(LineCollection(segments,colors=shades,linewidths=lw,alpha=alpha))
+    ax.update_datalim(points)
 
 def recording_format(path):
     try:
@@ -168,7 +197,7 @@ def draw_portrait(ax, values, colors, design):
         q = np.log1p(vals)
         n = len(q)
         for i, v in enumerate(q):
-            color = palette_color(colors,j,i)
+            color = palette_color(colors,j,i,i/max(1,n-1),float(vals[i]))
             k = 2*i+j
             angle = k*np.pi*(3-np.sqrt(5))
             ca, sa = np.cos(angle), np.sin(angle)
@@ -198,7 +227,7 @@ def draw_portrait(ax, values, colors, design):
             color = palette_color(colors,j,0)
             a = np.linspace(0,10*np.pi,n)+j*np.pi
             r = 2+np.arange(n)*.18+3*q
-            ax.plot(r*np.cos(a),r*np.sin(a),color=color,lw=.8)
+            colored_line(ax,r*np.cos(a),r*np.sin(a),colors,j,vals,lw=.8,alpha=1)
     ax.autoscale_view()
     lo,hi = ax.get_xlim()
     bot,top = ax.get_ylim()
@@ -223,7 +252,7 @@ def draw_spatial(ax, axes, colors, design):
         t = np.linspace(0,1,80)
         if design == "Anthesis":
             for i,(x,y,z) in enumerate(q):
-                color = palette_color(colors,j,i)
+                color = palette_color(colors,j,i,i/max(1,n-1),float(np.linalg.norm(data[i])))
                 a = (2*i+j)*np.pi*(3-np.sqrt(5))
                 r = 25*np.linalg.norm([x,y,z])*np.sin(np.pi*t/2)
                 w = 12*x*np.sin(np.pi*t)
@@ -236,7 +265,7 @@ def draw_spatial(ax, axes, colors, design):
             spectrum = np.fft.rfft(q-q.mean(axis=0),axis=0)/n
             theta = np.linspace(0,2*np.pi,720)
             for k in range(1,len(spectrum)):
-                color = palette_color(colors,j,k)
+                color = palette_color(colors,j,k,k/max(1,len(spectrum)-1),float(np.linalg.norm(spectrum[k])))
                 c = spectrum[k]
                 r = 2+k*.32+12*np.real(c[0]*np.exp(1j*k*theta))
                 ax.plot(r*np.cos(theta)+12*np.real(c[1]*np.exp(1j*k*theta)),r*np.sin(theta)+12*np.real(c[2]*np.exp(1j*k*theta)),color=color,lw=.45,alpha=.6)
@@ -245,7 +274,7 @@ def draw_spatial(ax, axes, colors, design):
             for k in range(3):
                 color = palette_color(colors,j,k)
                 r = 8+np.arange(n)*.12+9*q[:,k]
-                ax.plot(r*np.cos(theta+k*2*np.pi/3),r*np.sin(theta+k*2*np.pi/3),color=color,lw=.9,alpha=.8)
+                colored_line(ax,r*np.cos(theta+k*2*np.pi/3),r*np.sin(theta+k*2*np.pi/3),colors,j,data[:,k],lw=.9,index=k)
         else:
             theta = 2*np.pi*t
             for i,(x,y,z) in enumerate(q):
@@ -286,7 +315,7 @@ class Studio:
         folder_button = ttk.Button(panel,text="Load data folder",command=self.folder)
         folder_button.pack(fill="x",pady=10)
         self.controls.append(folder_button)
-        self.recordings = tk.Listbox(panel,width=35,height=7,exportselection=False)
+        self.recordings = tk.Listbox(panel,width=35,height=5,exportselection=False)
         self.recordings.pack(fill="x")
         group_button = ttk.Button(panel,text="Family / group studio",command=self.group)
         group_button.pack(fill="x",pady=3)
@@ -297,7 +326,7 @@ class Studio:
         self.controls.append(individual_button)
         self.bounds = []
         for label in ("Outward start (s)","Outward end (s)","Return start (s)","Return end (s)"):
-            ttk.Label(panel,text=label).pack(anchor="w",pady=(8,0))
+            ttk.Label(panel,text=label).pack(anchor="w",pady=(3,0))
             v = tk.StringVar()
             v.trace_add("write",self.invalidate)
             entry = ttk.Entry(panel,textvariable=v)
@@ -310,12 +339,18 @@ class Studio:
         design_box.pack(fill="x")
         self.controls.append(design_box)
         design_box.bind("<<ComboboxSelected>>",lambda e:self.preview())
-        self.palette = tk.StringVar(value="Herbarium")
+        self.palette = tk.StringVar(value="Peacock")
         ttk.Label(panel,text="Palette").pack(anchor="w",pady=(12,0))
         cb = ttk.Combobox(panel,textvariable=self.palette,values=list(PALETTES),state="readonly")
         cb.pack(fill="x")
         self.controls.append(cb)
         cb.bind("<<ComboboxSelected>>",lambda e:self.preview())
+        self.color_mode = tk.StringVar(value="Full spectrum")
+        ttk.Label(panel,text="Colour mapping").pack(anchor="w")
+        mapping = ttk.Combobox(panel,textvariable=self.color_mode,values=COLOR_MODES,state="readonly")
+        mapping.pack(fill="x")
+        mapping.bind("<<ComboboxSelected>>",lambda e:self.preview())
+        self.controls.append(mapping)
         preview_button = ttk.Button(panel,text="Generate preview",command=self.preview)
         preview_button.pack(fill="x",pady=8)
         self.controls.append(preview_button)
@@ -491,7 +526,7 @@ class Studio:
             self.progress.configure(value=50)
             self.status.set("Rendering "+self.design.get()+"…")
             self.root.update_idletasks()
-            limit,values,axes = render_design(self.ax,self.data,(s,e,u,v),colors,self.design.get())
+            limit,values,axes = render_design(self.ax,self.data,(s,e,u,v),ColorScheme(colors,self.color_mode.get(),self.paths.index(self.path)),self.design.get())
             self.ax.set(xlim=(-limit,limit),ylim=(-limit,limit),aspect="equal")
             self.ax.set_axis_off()
             self.fig.subplots_adjust(left=.04,right=.96,bottom=.04,top=.96)
@@ -499,7 +534,7 @@ class Studio:
             self.name_specs = [(self.ax,self.path.stem)]
             self.refresh_names()
             self.canvas.draw()
-            self.provenance = {"method":"portrait-rms-v2","design":self.design.get(),"transform":"log1p except radial original","sha256":self.digest,"source":self.path.name,"intervals_seconds":[[s,e],[u,v]],"palette":self.palette.get(),"rms_bins":[x.tolist() for x in values],"gravity_reference":9.80665,"import_audit":self.audit,"display_subject_names":bool(self.show_names.get()),"axis_std_bins":[x.tolist() for x in axes],"spatial_method":"axis standard deviations per elapsed-time bin; log1p; fixed geometry; Resonance uses FFT of variability envelope"}
+            self.provenance = {"method":"portrait-rms-v2","design":self.design.get(),"transform":"log1p except radial original","sha256":self.digest,"source":self.path.name,"intervals_seconds":[[s,e],[u,v]],"palette":self.palette.get(),"color_mapping":self.color_mode.get(),"palette_colors":list(PALETTES[self.palette.get()]),"color_subject_index":self.paths.index(self.path),"rms_bins":[x.tolist() for x in values],"gravity_reference":9.80665,"import_audit":self.audit,"display_subject_names":bool(self.show_names.get()),"axis_std_bins":[x.tolist() for x in axes],"spatial_method":"axis standard deviations per elapsed-time bin; log1p; fixed geometry; Resonance uses FFT of variability envelope"}
             self.progress.configure(value=100)
             for button in self.export_buttons: button.state(["!disabled"])
             self.status.set(f"{self.path.name} | {self.design.get()} ready. Check intervals. Excluded {self.audit['nonfinite_excluded']} nonfinite rows; retained {self.audit['duplicate_timestamps_retained']} duplicate times; sorted {self.audit['minor_timestamp_reversals_sorted']} reversals.")
@@ -572,7 +607,7 @@ class Studio:
                     limit,rms,axes=render_design(ax,data,bounds,colors,design)
                     plots.append((ax,limit))
                     self.name_specs.append((ax,p.stem))
-                    meta.append({"source":p.name,"sha256":digest,"intervals":bounds,"audit":audit})
+                    meta.append({"source":p.name,"sha256":digest,"intervals":bounds,"audit":audit,"color_subject_index":self.paths.index(p)})
                 limit=max(l for ax,l in plots)
                 for ax,_ in plots:
                     ax.set(xlim=(-limit,limit),ylim=(-limit,limit),aspect="equal")
@@ -583,13 +618,14 @@ class Studio:
                 # All participant channels retained as separate strands.
                 for i,(p,data,digest,audit,bounds) in enumerate(records):
                     for j,(lo,hi) in enumerate(zip(bounds[::2],bounds[1::2])):
+                        scheme=ColorScheme(colors,self.color_mode.get(),self.paths.index(p))
                         q=np.log1p(axis_bins(data,lo,hi))
                         t=np.linspace(0,8*np.pi,len(q))
                         for k in range(3):
                             a=t+2*np.pi*(3*i+k)/(3*len(records))+j*np.pi
                             r=5+np.arange(len(q))*.12+8*q[:,k]
-                            ax.plot(r*np.cos(a),r*np.sin(a),color=palette_color(colors,j,3*i+k),lw=.65,alpha=.7)
-                    meta.append({"source":p.name,"sha256":digest,"intervals":bounds,"audit":audit})
+                            colored_line(ax,r*np.cos(a),r*np.sin(a),scheme,j,np.expm1(q[:,k]),lw=.65,alpha=.7,index=k)
+                    meta.append({"source":p.name,"sha256":digest,"intervals":bounds,"audit":audit,"color_subject_index":self.paths.index(p)})
                 self.name_specs.append((ax," · ".join(p.stem for p,*_ in records)))
                 ax.set_aspect("equal")
                 ax.set_axis_off()
@@ -597,7 +633,7 @@ class Studio:
             self.fig.subplots_adjust(left=.03,right=.97,bottom=.03,top=.97,wspace=.02,hspace=.02)
             self.refresh_names()
             self.canvas.draw()
-            self.provenance={"method":"group-v1","mode":kind,"display_subject_names":bool(self.show_names.get()),"design":design if kind=="Collective" else "multichannel spiral","palette":palette,"participants":meta,"alignment":"180 equal elapsed-time bins per journey; no simultaneous movement implied"}
+            self.provenance={"method":"group-v1","mode":kind,"display_subject_names":bool(self.show_names.get()),"design":design if kind=="Collective" else "multichannel spiral","palette":palette,"color_mapping":self.color_mode.get(),"palette_colors":list(PALETTES[palette]),"participants":meta,"alignment":"180 equal elapsed-time bins per journey; no simultaneous movement implied"}
             for button in self.export_buttons: button.state(["!disabled"])
             self.progress.configure(value=100)
             self.status.set(f"{kind}: {len(records)} participants. Review automatic intervals.")
