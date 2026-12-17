@@ -1,4 +1,7 @@
 import csv
+import io
+import zipfile
+from openpyxl import load_workbook
 import hashlib
 import json
 import re
@@ -19,10 +22,24 @@ PALETTES = {
 
 def load_recording(path):
     raw = Path(path).read_bytes()
-    rows = list(csv.reader(raw.decode("utf-8-sig").splitlines()))
+    tables = []
+    if path.suffix.lower() == ".xlsx":
+        wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        try:
+            tables = [list(ws.values) for ws in wb.worksheets]
+        finally:
+            wb.close()
+    elif path.suffix.lower() == ".zip":
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            tables = [list(csv.reader(z.read(n).decode("utf-8-sig").splitlines())) for n in z.namelist() if n.lower().endswith(".csv")]
+    else:
+        tables = [list(csv.reader(raw.decode("utf-8-sig").splitlines()))]
+    rows = next((r for r in tables if r and all(any(re.sub(r"[^a-z0-9]", "", str(h).lower()).startswith("acceleration"+axis) for h in r[0]) for axis in "xyz")), None)
+    if rows is None:
+        raise ValueError("No raw acceleration XYZ table found")
     if not rows:
         raise ValueError("Empty CSV")
-    headers = [re.sub(r"[^a-z0-9]", "", x.lower()) for x in rows[0]]
+    headers = [re.sub(r"[^a-z0-9]", "", str(x).lower()) for x in rows[0]]
     def column(prefixes):
         return next(i for i, h in enumerate(headers) if any(h.startswith(p) for p in prefixes))
     try:
@@ -33,6 +50,31 @@ def load_recording(path):
     if a.ndim != 2 or len(a) < 2 or not np.isfinite(a).all() or np.any(np.diff(a[:,0]) <= 0):
         raise ValueError("Recording must contain finite, strictly increasing timestamps")
     return a, hashlib.sha256(raw).hexdigest()
+
+def detect_journeys(a):
+    t = a[:,0]
+    dev = np.linalg.norm(a[:,1:4],axis=1)-9.80665
+    edges = np.arange(np.ceil(t[0]),np.floor(t[-1])+1)
+    if len(edges)<30:
+        raise ValueError("Recording too short for automatic detection")
+    idx = np.searchsorted(t,edges)
+    energy = np.array([np.sqrt(np.mean(dev[i:j]**2)) if j>i else np.nan for i,j in zip(idx[:-1],idx[1:])])
+    if not np.isfinite(energy).all():
+        raise ValueError("Missing acceleration intervals; review manually")
+    smooth = np.array([np.median(energy[max(0,i-2):i+3]) for i in range(len(energy))])
+    low,high = np.percentile(smooth,[15,85])
+    if high-low < .2:
+        raise ValueError("No clear movement contrast; enter intervals manually")
+    active = smooth > max(.15,low+.25*(high-low))
+    changes = np.flatnonzero(np.diff(np.r_[False,~active,False]))
+    for i,j in zip(changes[::2],changes[1::2]):
+        if i>0 and j<len(active) and j-i<5:
+            active[i:j]=True
+    changes = np.flatnonzero(np.diff(np.r_[False,active,False]))
+    runs = [(float(edges[i]),float(edges[j])) for i,j in zip(changes[::2],changes[1::2]) if j-i>=20]
+    if len(runs)<2:
+        raise ValueError("Two sustained movement bouts not detected; enter intervals manually")
+    return (*runs[0],*runs[1])
 
 def features(a, start, end, n=180):
     if not np.isfinite([start,end]).all() or not a[0,0] <= start < end <= a[-1,0]:
@@ -97,13 +139,18 @@ class Studio:
     def folder(self):
         folder = filedialog.askdirectory()
         if not folder: return
-        self.paths = sorted(Path(folder).rglob("*.csv"))
+        self.paths = sorted(p for p in Path(folder).rglob("*") if p.is_file() and p.suffix.lower() in (".csv",".xlsx",".zip") and not p.name.startswith("~$"))
         self.recordings.delete(0,"end")
         self.data = None
         self.invalidate()
         for p in self.paths:
             self.recordings.insert("end",str(p.relative_to(folder)))
-        self.status.set(f"{len(self.paths)} CSV files found. Select raw acceleration.")
+        self.status.set(f"{len(self.paths)} recordings found.")
+        if self.paths:
+            self.recordings.selection_set(0)
+            self.select()
+        else:
+            messagebox.showwarning("Import","No CSV, XLSX or ZIP recordings found. Select a local downloaded folder.")
 
     def select(self,event=None):
         sel = self.recordings.curselection()
@@ -114,7 +161,16 @@ class Studio:
             self.path = self.paths[sel[0]]
             self.data,self.digest = load_recording(self.path)
             for v in self.bounds: v.set("")
-            self.status.set(f"{len(self.data)} samples; {self.data[0,0]:.2f}–{self.data[-1,0]:.2f} s. Enter verified journey intervals.")
+            try:
+                bounds = detect_journeys(self.data)
+            except ValueError as exc:
+                self.status.set(str(exc))
+                return
+            for field,value in zip(self.bounds,bounds):
+                field.set(str(value))
+            self.preview()
+            if self.provenance:
+                self.status.set("Estimated first two movement bouts. Check intervals before export; direction not verified.")
         except Exception as e:
             self.status.set(str(e))
 
