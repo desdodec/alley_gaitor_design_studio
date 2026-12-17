@@ -187,6 +187,61 @@ def draw_portrait(ax, values, colors, design):
     bot,top = ax.get_ylim()
     return max(abs(lo),abs(hi),abs(bot),abs(top),1)*1.08
 
+NEW_DESIGNS = ("Anthesis", "Resonance", "Interwoven", "Morphogenesis")
+DESIGNS = DESIGNS + NEW_DESIGNS
+
+def axis_bins(a, start, end, n=180):
+    edges = np.linspace(start,end,n+1)
+    result = []
+    for lo,hi in zip(edges[:-1],edges[1:]):
+        x = a[(a[:,0]>=lo)&(a[:,0]<hi),1:4]
+        if not len(x): raise ValueError("Empty time bin")
+        result.append(np.std(x,axis=0))
+    return np.asarray(result)
+
+def draw_spatial(ax, axes, colors, design):
+    for j,(data,color) in enumerate(zip(axes,colors)):
+        q = np.log1p(data)
+        n = len(q)
+        t = np.linspace(0,1,80)
+        if design == "Anthesis":
+            for i,(x,y,z) in enumerate(q):
+                a = (2*i+j)*np.pi*(3-np.sqrt(5))
+                r = 25*np.linalg.norm([x,y,z])*np.sin(np.pi*t/2)
+                w = 12*x*np.sin(np.pi*t)
+                bend = 9*y*t*t
+                h = 12*z*np.sin(np.pi*t)
+                for sign in (-1,1):
+                    ax.plot(r*np.cos(a)-(sign*w+bend)*np.sin(a), .78*(r*np.sin(a)+(sign*w+bend)*np.cos(a))+h,color=color,lw=.48,alpha=.65)
+        elif design == "Resonance":
+            # Spectrum of the axis-variability envelope, not raw vibration.
+            spectrum = np.fft.rfft(q-q.mean(axis=0),axis=0)/n
+            theta = np.linspace(0,2*np.pi,720)
+            for k in range(1,len(spectrum)):
+                c = spectrum[k]
+                r = 2+k*.32+12*np.real(c[0]*np.exp(1j*k*theta))
+                ax.plot(r*np.cos(theta)+12*np.real(c[1]*np.exp(1j*k*theta)),r*np.sin(theta)+12*np.real(c[2]*np.exp(1j*k*theta)),color=color,lw=.45,alpha=.6)
+        elif design == "Interwoven":
+            theta = np.linspace(0,6*np.pi,n)+j*np.pi
+            for k in range(3):
+                r = 8+np.arange(n)*.12+9*q[:,k]
+                ax.plot(r*np.cos(theta+k*2*np.pi/3),r*np.sin(theta+k*2*np.pi/3),color=color,lw=.9,alpha=.8)
+        else:
+            theta = 2*np.pi*t
+            for i,(x,y,z) in enumerate(q):
+                a = i/n*2*np.pi+j*np.pi
+                cx,cy = 18*np.cos(a),18*np.sin(a)
+                ax.plot(cx+8*x*np.cos(theta)*np.cos(a)-8*y*np.sin(theta)*np.sin(a),cy+8*x*np.cos(theta)*np.sin(a)+8*y*np.sin(theta)*np.cos(a)+5*z*np.sin(2*theta),color=color,lw=.45,alpha=.6)
+    ax.autoscale_view()
+    return max(1,*map(abs,ax.get_xlim()),*map(abs,ax.get_ylim()))*1.08
+
+def render_design(ax,data,bounds,colors,design):
+    s,e,u,v=bounds
+    rms=[features(data,s,e),features(data,u,v)]
+    axes=[axis_bins(data,s,e),axis_bins(data,u,v)]
+    limit=draw_spatial(ax,axes,colors,design) if design in NEW_DESIGNS else draw_portrait(ax,rms,colors,design)
+    return limit,rms,axes
+
 class Studio:
     def __init__(self, root):
         self.root = root
@@ -208,6 +263,9 @@ class Studio:
         self.controls.append(folder_button)
         self.recordings = tk.Listbox(panel,width=35,height=7,exportselection=False)
         self.recordings.pack(fill="x")
+        group_button = ttk.Button(panel,text="Family / group studio",command=self.group)
+        group_button.pack(fill="x",pady=3)
+        self.controls.append(group_button)
         self.recordings.bind("<<ListboxSelect>>",self.select)
         self.bounds = []
         for label in ("Outward start (s)","Outward end (s)","Return start (s)","Return end (s)"):
@@ -256,7 +314,8 @@ class Studio:
 
     def clear_preview(self):
         self.invalidate()
-        self.ax.clear()
+        self.fig.clear()
+        self.ax=self.fig.add_subplot(111)
         self.ax.set_axis_off()
         self.canvas.draw_idle()
 
@@ -370,17 +429,18 @@ class Studio:
             values = [features(self.data,s,e),features(self.data,u,v)]
             bg,c1,c2 = PALETTES[self.palette.get()]
             self.fig.set_facecolor(bg)
-            self.ax.clear()
+            self.fig.clear()
+            self.ax=self.fig.add_subplot(111)
             self.ax.set_facecolor(bg)
             self.progress.configure(value=50)
             self.status.set("Rendering "+self.design.get()+"…")
             self.root.update_idletasks()
-            limit = draw_portrait(self.ax, values, (c1,c2), self.design.get())
+            limit,values,axes = render_design(self.ax,self.data,(s,e,u,v),(c1,c2),self.design.get())
             self.ax.set(xlim=(-limit,limit),ylim=(-limit,limit),aspect="equal")
             self.ax.set_axis_off()
             self.fig.subplots_adjust(left=.04,right=.96,bottom=.04,top=.96)
             self.canvas.draw()
-            self.provenance = {"method":"portrait-rms-v2","design":self.design.get(),"transform":"log1p except radial original","sha256":self.digest,"source":self.path.name,"intervals_seconds":[[s,e],[u,v]],"palette":self.palette.get(),"rms_bins":[x.tolist() for x in values],"gravity_reference":9.80665,"import_audit":self.audit}
+            self.provenance = {"method":"portrait-rms-v2","design":self.design.get(),"transform":"log1p except radial original","sha256":self.digest,"source":self.path.name,"intervals_seconds":[[s,e],[u,v]],"palette":self.palette.get(),"rms_bins":[x.tolist() for x in values],"gravity_reference":9.80665,"import_audit":self.audit,"axis_std_bins":[x.tolist() for x in axes],"spatial_method":"axis standard deviations per elapsed-time bin; log1p; fixed geometry; Resonance uses FFT of variability envelope"}
             self.progress.configure(value=100)
             for button in self.export_buttons: button.state(["!disabled"])
             self.status.set(f"{self.path.name} | {self.design.get()} ready. Check intervals. Excluded {self.audit['nonfinite_excluded']} nonfinite rows; retained {self.audit['duplicate_timestamps_retained']} duplicate times; sorted {self.audit['minor_timestamp_reversals_sorted']} reversals.")
@@ -388,6 +448,86 @@ class Studio:
             self.progress.configure(value=0)
             self.clear_preview()
             self.status.set(f"Preview failed: {e}")
+
+    def group(self):
+        if self.busy or not self.paths: return
+        win=tk.Toplevel(self.root)
+        win.title("Family / group studio")
+        win.geometry("440x480")
+        ttk.Label(win,text="Select participants (Ctrl / Shift for multiple)").pack(pady=8)
+        listing=tk.Listbox(win,selectmode="extended",exportselection=False)
+        listing.pack(fill="both",expand=True,padx=12)
+        for p in self.paths: listing.insert("end",p.name)
+        listing.selection_set(0,"end")
+        mode=tk.StringVar(value="Collective")
+        ttk.Combobox(win,textvariable=mode,values=["Collective","Composite"],state="readonly").pack(pady=6)
+        ttk.Label(win,text="Uses current design and palette; automatic intervals for other recordings.",wraplength=400).pack(pady=6)
+        def go():
+            paths=[self.paths[i] for i in listing.curselection()]
+            if not paths: return
+            kind=mode.get()
+            design=self.design.get()
+            palette=self.palette.get()
+            current=self.path if self.data is not None else None
+            try:
+                manual=tuple(float(x.get()) for x in self.bounds) if current in paths else None
+            except ValueError:
+                messagebox.showerror("Group","Complete current participant intervals first.",parent=win)
+                return
+            win.destroy()
+            def work():
+                records=[]
+                for p in paths:
+                    data,digest,audit=load_recording(p)
+                    bounds=manual if p==current else detect_journeys(data)
+                    records.append((p,data,digest,audit,bounds))
+                return records
+            def done(records):
+                try:
+                    self.fig.clear()
+                    bg,c1,c2=PALETTES[palette]
+                    self.fig.set_facecolor(bg)
+                    meta=[]
+                    if kind=="Collective":
+                        cols=int(np.ceil(np.sqrt(len(records))))
+                        rows=int(np.ceil(len(records)/cols))
+                        plots=[]
+                        for i,(p,data,digest,audit,bounds) in enumerate(records):
+                            ax=self.fig.add_subplot(rows,cols,i+1)
+                            ax.set_facecolor(bg)
+                            limit,rms,axes=render_design(ax,data,bounds,(c1,c2),design)
+                            plots.append((ax,limit))
+                            meta.append({"source":p.name,"sha256":digest,"intervals":bounds,"audit":audit})
+                        limit=max(l for ax,l in plots)
+                        for ax,_ in plots:
+                            ax.set(xlim=(-limit,limit),ylim=(-limit,limit),aspect="equal")
+                            ax.set_axis_off()
+                    else:
+                        ax=self.fig.add_subplot(111)
+                        ax.set_facecolor(bg)
+                        # All participant channels retained as separate strands.
+                        for i,(p,data,digest,audit,bounds) in enumerate(records):
+                            for j,(lo,hi) in enumerate(zip(bounds[::2],bounds[1::2])):
+                                q=np.log1p(axis_bins(data,lo,hi))
+                                t=np.linspace(0,8*np.pi,len(q))
+                                for k in range(3):
+                                    a=t+2*np.pi*(3*i+k)/(3*len(records))+j*np.pi
+                                    r=5+np.arange(len(q))*.12+8*q[:,k]
+                                    ax.plot(r*np.cos(a),r*np.sin(a),color=(c1,c2)[j],lw=.65,alpha=.7)
+                            meta.append({"source":p.name,"sha256":digest,"intervals":bounds,"audit":audit})
+                        ax.set_aspect("equal")
+                        ax.set_axis_off()
+                    self.ax=self.fig.axes[0]
+                    self.fig.subplots_adjust(left=.03,right=.97,bottom=.03,top=.97,wspace=.02,hspace=.02)
+                    self.canvas.draw()
+                    self.provenance={"method":"group-v1","mode":kind,"design":design if kind=="Collective" else "multichannel spiral","palette":palette,"participants":meta,"alignment":"180 equal elapsed-time bins per journey; no simultaneous movement implied"}
+                    for button in self.export_buttons: button.state(["!disabled"])
+                    self.progress.configure(value=100)
+                    self.status.set(f"{kind}: {len(records)} participants. Review automatic intervals.")
+                except Exception as exc:
+                    self.status.set(f"Group rendering failed: {exc}")
+            self.task(work,done,"Loading group recordings…")
+        ttk.Button(win,text="Generate group portrait",command=go).pack(pady=12)
 
     def export(self,ext):
         if self.provenance is None:
