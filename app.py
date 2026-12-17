@@ -224,7 +224,6 @@ def draw_portrait(ax, values, colors, design):
                 a = (i*np.pi*(3-np.sqrt(5))) % np.pi+j*np.pi
                 ax.plot([0,20*vals[i]*np.cos(a)],[0,20*vals[i]*np.sin(a)],color=color,lw=.65)
         if design == "Contour imprint":
-            color = palette_color(colors,j,0)
             a = np.linspace(0,10*np.pi,n)+j*np.pi
             r = 2+np.arange(n)*.18+3*q
             colored_line(ax,r*np.cos(a),r*np.sin(a),colors,j,vals,lw=.8,alpha=1)
@@ -604,7 +603,7 @@ class Studio:
                 for i,(p,data,digest,audit,bounds) in enumerate(records):
                     ax=self.fig.add_subplot(rows,cols,i+1)
                     ax.set_facecolor(bg)
-                    limit,rms,axes=render_design(ax,data,bounds,colors,design)
+                    limit,rms,axes=render_design(ax,data,bounds,ColorScheme(colors,self.color_mode.get(),self.paths.index(p)),design)
                     plots.append((ax,limit))
                     self.name_specs.append((ax,p.stem))
                     meta.append({"source":p.name,"sha256":digest,"intervals":bounds,"audit":audit,"color_subject_index":self.paths.index(p)})
