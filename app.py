@@ -23,6 +23,21 @@ PALETTES = {
     "Ember": ("#f9eee5", "#942d28", "#d48a44"),
 }
 
+# Rich palettes: background, outward base, return base, additional accents.
+PALETTES.update({
+    "Botanical spectrum": ("#f5f0e5","#315c49","#b65d48","#d2a23c","#768d65","#795d89"),
+    "Peacock": ("#101923","#24b9b0","#e9b44c","#426bd1","#a76dd2","#e77d80"),
+    "Wild meadow": ("#f8f4e8","#526b38","#a23e68","#d39a26","#647bb0","#d76d48"),
+    "Aurora": ("#101322","#50e3c2","#f29bb2","#8b7cf6","#52a9ef","#f6ce79"),
+    "Mineral": ("#f1ece5","#265c79","#a54b39","#b18b35","#657d73","#785c80"),
+    "Electric": ("#101018","#00d9ff","#ff4da6","#f9df45","#9d77ff","#62e88a"),
+})
+
+def palette_color(colors, journey, index):
+    if len(colors)==2:
+        return colors[journey]
+    return colors[(index+journey*2)%len(colors)]
+
 def recording_format(path):
     try:
         with path.open("rb") as stream:
@@ -149,10 +164,11 @@ DESIGNS = ("Petal bloom", "Seedhead", "Allium", "Contour imprint", "Radial origi
 def draw_portrait(ax, values, colors, design):
     # Shared monotonic compression, not per-person normalization.
     # One mark per measured bin; no random or duplicated marks.
-    for j, (vals, color) in enumerate(zip(values, colors)):
+    for j, (vals, color) in enumerate(zip(values, colors[:2])):
         q = np.log1p(vals)
         n = len(q)
         for i, v in enumerate(q):
+            color = palette_color(colors,j,i)
             k = 2*i+j
             angle = k*np.pi*(3-np.sqrt(5))
             ca, sa = np.cos(angle), np.sin(angle)
@@ -179,6 +195,7 @@ def draw_portrait(ax, values, colors, design):
                 a = (i*np.pi*(3-np.sqrt(5))) % np.pi+j*np.pi
                 ax.plot([0,20*vals[i]*np.cos(a)],[0,20*vals[i]*np.sin(a)],color=color,lw=.65)
         if design == "Contour imprint":
+            color = palette_color(colors,j,0)
             a = np.linspace(0,10*np.pi,n)+j*np.pi
             r = 2+np.arange(n)*.18+3*q
             ax.plot(r*np.cos(a),r*np.sin(a),color=color,lw=.8)
@@ -200,12 +217,13 @@ def axis_bins(a, start, end, n=180):
     return np.asarray(result)
 
 def draw_spatial(ax, axes, colors, design):
-    for j,(data,color) in enumerate(zip(axes,colors)):
+    for j,(data,color) in enumerate(zip(axes,colors[:2])):
         q = np.log1p(data)
         n = len(q)
         t = np.linspace(0,1,80)
         if design == "Anthesis":
             for i,(x,y,z) in enumerate(q):
+                color = palette_color(colors,j,i)
                 a = (2*i+j)*np.pi*(3-np.sqrt(5))
                 r = 25*np.linalg.norm([x,y,z])*np.sin(np.pi*t/2)
                 w = 12*x*np.sin(np.pi*t)
@@ -218,12 +236,14 @@ def draw_spatial(ax, axes, colors, design):
             spectrum = np.fft.rfft(q-q.mean(axis=0),axis=0)/n
             theta = np.linspace(0,2*np.pi,720)
             for k in range(1,len(spectrum)):
+                color = palette_color(colors,j,k)
                 c = spectrum[k]
                 r = 2+k*.32+12*np.real(c[0]*np.exp(1j*k*theta))
                 ax.plot(r*np.cos(theta)+12*np.real(c[1]*np.exp(1j*k*theta)),r*np.sin(theta)+12*np.real(c[2]*np.exp(1j*k*theta)),color=color,lw=.45,alpha=.6)
         elif design == "Interwoven":
             theta = np.linspace(0,6*np.pi,n)+j*np.pi
             for k in range(3):
+                color = palette_color(colors,j,k)
                 r = 8+np.arange(n)*.12+9*q[:,k]
                 ax.plot(r*np.cos(theta+k*2*np.pi/3),r*np.sin(theta+k*2*np.pi/3),color=color,lw=.9,alpha=.8)
         else:
@@ -258,6 +278,8 @@ class Studio:
         self.show_names = tk.BooleanVar(value=False)
         self.name_artists = []
         self.name_specs = []
+        self.group_records = None
+        self.group_kind = None
         panel = ttk.Frame(root,padding=16)
         panel.pack(side="left",fill="y")
         ttk.Label(panel,text="DESIGN STUDIO",font=("TkDefaultFont",16,"bold")).pack(anchor="w")
@@ -270,6 +292,9 @@ class Studio:
         group_button.pack(fill="x",pady=3)
         self.controls.append(group_button)
         self.recordings.bind("<<ListboxSelect>>",self.select)
+        individual_button = ttk.Button(panel,text="Return to individual",command=self.return_individual)
+        individual_button.pack(fill="x",pady=2)
+        self.controls.append(individual_button)
         self.bounds = []
         for label in ("Outward start (s)","Outward end (s)","Return start (s)","Return end (s)"):
             ttk.Label(panel,text=label).pack(anchor="w",pady=(8,0))
@@ -385,6 +410,7 @@ class Studio:
         folder = filedialog.askdirectory()
         if not folder: return
         self.data = None
+        self.group_records = None
         self.cache.clear()
         self.load_error = ""
         self.recordings.delete(0,"end")
@@ -408,8 +434,9 @@ class Studio:
         sel = self.recordings.curselection()
         if not sel: return
         path = self.paths[sel[0]]
-        if self.data is not None and getattr(self,"path",None)==path:
+        if self.group_records is None and self.data is not None and getattr(self,"path",None)==path:
             return
+        self.group_records = None
         self.clear_preview()
         self.data = None
         self.load_error = ""
@@ -435,8 +462,15 @@ class Studio:
         else:
             self.task(work,done,f"Reading {path.name} and detecting journeys…")
 
+    def return_individual(self):
+        self.group_records = None
+        self.preview()
+
     def preview(self):
         if self.busy: return
+        if self.group_records is not None:
+            self.render_group(self.group_records,self.group_kind)
+            return
         self.invalidate()
         if self.data is None:
             self.status.set(self.load_error or "Load a recording first.")
@@ -449,7 +483,7 @@ class Studio:
             s,e,u,v = [float(x.get()) for x in self.bounds]
             if not s < e <= u < v: raise ValueError("Intervals must be ordered and non-overlapping")
             values = [features(self.data,s,e),features(self.data,u,v)]
-            bg,c1,c2 = PALETTES[self.palette.get()]
+            bg,*colors = PALETTES[self.palette.get()]
             self.fig.set_facecolor(bg)
             self.fig.clear()
             self.ax=self.fig.add_subplot(111)
@@ -457,7 +491,7 @@ class Studio:
             self.progress.configure(value=50)
             self.status.set("Rendering "+self.design.get()+"…")
             self.root.update_idletasks()
-            limit,values,axes = render_design(self.ax,self.data,(s,e,u,v),(c1,c2),self.design.get())
+            limit,values,axes = render_design(self.ax,self.data,(s,e,u,v),colors,self.design.get())
             self.ax.set(xlim=(-limit,limit),ylim=(-limit,limit),aspect="equal")
             self.ax.set_axis_off()
             self.fig.subplots_adjust(left=.04,right=.96,bottom=.04,top=.96)
@@ -508,56 +542,67 @@ class Studio:
                     records.append((p,data,digest,audit,bounds))
                 return records
             def done(records):
-                try:
-                    self.fig.clear()
-                    bg,c1,c2=PALETTES[palette]
-                    self.fig.set_facecolor(bg)
-                    meta=[]
-                    self.name_specs=[]
-                    self.name_artists=[]
-                    if kind=="Collective":
-                        cols=int(np.ceil(np.sqrt(len(records))))
-                        rows=int(np.ceil(len(records)/cols))
-                        plots=[]
-                        for i,(p,data,digest,audit,bounds) in enumerate(records):
-                            ax=self.fig.add_subplot(rows,cols,i+1)
-                            ax.set_facecolor(bg)
-                            limit,rms,axes=render_design(ax,data,bounds,(c1,c2),design)
-                            plots.append((ax,limit))
-                            self.name_specs.append((ax,p.stem))
-                            meta.append({"source":p.name,"sha256":digest,"intervals":bounds,"audit":audit})
-                        limit=max(l for ax,l in plots)
-                        for ax,_ in plots:
-                            ax.set(xlim=(-limit,limit),ylim=(-limit,limit),aspect="equal")
-                            ax.set_axis_off()
-                    else:
-                        ax=self.fig.add_subplot(111)
-                        ax.set_facecolor(bg)
-                        # All participant channels retained as separate strands.
-                        for i,(p,data,digest,audit,bounds) in enumerate(records):
-                            for j,(lo,hi) in enumerate(zip(bounds[::2],bounds[1::2])):
-                                q=np.log1p(axis_bins(data,lo,hi))
-                                t=np.linspace(0,8*np.pi,len(q))
-                                for k in range(3):
-                                    a=t+2*np.pi*(3*i+k)/(3*len(records))+j*np.pi
-                                    r=5+np.arange(len(q))*.12+8*q[:,k]
-                                    ax.plot(r*np.cos(a),r*np.sin(a),color=(c1,c2)[j],lw=.65,alpha=.7)
-                            meta.append({"source":p.name,"sha256":digest,"intervals":bounds,"audit":audit})
-                        self.name_specs.append((ax," · ".join(p.stem for p,*_ in records)))
-                        ax.set_aspect("equal")
-                        ax.set_axis_off()
-                    self.ax=self.fig.axes[0]
-                    self.fig.subplots_adjust(left=.03,right=.97,bottom=.03,top=.97,wspace=.02,hspace=.02)
-                    self.refresh_names()
-                    self.canvas.draw()
-                    self.provenance={"method":"group-v1","mode":kind,"display_subject_names":bool(self.show_names.get()),"design":design if kind=="Collective" else "multichannel spiral","palette":palette,"participants":meta,"alignment":"180 equal elapsed-time bins per journey; no simultaneous movement implied"}
-                    for button in self.export_buttons: button.state(["!disabled"])
-                    self.progress.configure(value=100)
-                    self.status.set(f"{kind}: {len(records)} participants. Review automatic intervals.")
-                except Exception as exc:
-                    self.status.set(f"Group rendering failed: {exc}")
+                self.group_records = records
+                self.group_kind = kind
+                self.render_group(records,kind)
             self.task(work,done,"Loading group recordings…")
         ttk.Button(win,text="Generate group portrait",command=go).pack(pady=12)
+
+    def render_group(self,records,kind):
+        self.invalidate()
+        design=self.design.get()
+        palette=self.palette.get()
+        self.status.set("Rendering group portrait…")
+        self.progress.configure(value=50)
+        self.root.update_idletasks()
+        try:
+            self.fig.clear()
+            bg,*colors = PALETTES[palette]
+            self.fig.set_facecolor(bg)
+            meta=[]
+            self.name_specs=[]
+            self.name_artists=[]
+            if kind=="Collective":
+                cols=int(np.ceil(np.sqrt(len(records))))
+                rows=int(np.ceil(len(records)/cols))
+                plots=[]
+                for i,(p,data,digest,audit,bounds) in enumerate(records):
+                    ax=self.fig.add_subplot(rows,cols,i+1)
+                    ax.set_facecolor(bg)
+                    limit,rms,axes=render_design(ax,data,bounds,colors,design)
+                    plots.append((ax,limit))
+                    self.name_specs.append((ax,p.stem))
+                    meta.append({"source":p.name,"sha256":digest,"intervals":bounds,"audit":audit})
+                limit=max(l for ax,l in plots)
+                for ax,_ in plots:
+                    ax.set(xlim=(-limit,limit),ylim=(-limit,limit),aspect="equal")
+                    ax.set_axis_off()
+            else:
+                ax=self.fig.add_subplot(111)
+                ax.set_facecolor(bg)
+                # All participant channels retained as separate strands.
+                for i,(p,data,digest,audit,bounds) in enumerate(records):
+                    for j,(lo,hi) in enumerate(zip(bounds[::2],bounds[1::2])):
+                        q=np.log1p(axis_bins(data,lo,hi))
+                        t=np.linspace(0,8*np.pi,len(q))
+                        for k in range(3):
+                            a=t+2*np.pi*(3*i+k)/(3*len(records))+j*np.pi
+                            r=5+np.arange(len(q))*.12+8*q[:,k]
+                            ax.plot(r*np.cos(a),r*np.sin(a),color=palette_color(colors,j,3*i+k),lw=.65,alpha=.7)
+                    meta.append({"source":p.name,"sha256":digest,"intervals":bounds,"audit":audit})
+                self.name_specs.append((ax," · ".join(p.stem for p,*_ in records)))
+                ax.set_aspect("equal")
+                ax.set_axis_off()
+            self.ax=self.fig.axes[0]
+            self.fig.subplots_adjust(left=.03,right=.97,bottom=.03,top=.97,wspace=.02,hspace=.02)
+            self.refresh_names()
+            self.canvas.draw()
+            self.provenance={"method":"group-v1","mode":kind,"display_subject_names":bool(self.show_names.get()),"design":design if kind=="Collective" else "multichannel spiral","palette":palette,"participants":meta,"alignment":"180 equal elapsed-time bins per journey; no simultaneous movement implied"}
+            for button in self.export_buttons: button.state(["!disabled"])
+            self.progress.configure(value=100)
+            self.status.set(f"{kind}: {len(records)} participants. Review automatic intervals.")
+        except Exception as exc:
+            self.status.set(f"Group rendering failed: {exc}")
 
     def export(self,ext):
         if self.provenance is None:
